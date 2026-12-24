@@ -317,31 +317,36 @@ jobs:
               LOCK_FLAG="--locked"
             fi
 
-            if ! cargo test --workspace $LOCK_FLAG --quiet >"$LOG_FILE" 2>&1; then
-              RC=$?
+            RC=0
+            cargo test --workspace $LOCK_FLAG --quiet >"$LOG_FILE" 2>&1 || RC=$?
+            if [ "$RC" -ne 0 ]; then
               echo "::error::Native tests stage failed (exit code ${RC}). Re-run privately or check local build."
               exit 1
             fi
-            if ! rustup component add clippy >>"$LOG_FILE" 2>&1; then
-              RC=$?
+            RC=0
+            rustup component add clippy >>"$LOG_FILE" 2>&1 || RC=$?
+            if [ "$RC" -ne 0 ]; then
               echo "::error::Native linter setup failed (exit code ${RC})."
               exit 1
             fi
-            if ! cargo clippy --workspace --all-targets $LOCK_FLAG --quiet -- -D warnings >>"$LOG_FILE" 2>&1; then
-              RC=$?
+            RC=0
+            cargo clippy --workspace --all-targets $LOCK_FLAG --quiet -- -D warnings >>"$LOG_FILE" 2>&1 || RC=$?
+            if [ "$RC" -ne 0 ]; then
               echo "::error::Native lint stage failed (exit code ${RC}). Re-run privately or check local build."
               exit 1
             fi
             echo "Native tests and clippy passed."
 
-            if ! rustup target add aarch64-linux-android >>"$LOG_FILE" 2>&1; then
-              RC=$?
+            RC=0
+            rustup target add aarch64-linux-android >>"$LOG_FILE" 2>&1 || RC=$?
+            if [ "$RC" -ne 0 ]; then
               echo "::error::Native target setup failed (exit code ${RC})."
               exit 1
             fi
             if ! command -v cargo-ndk >/dev/null 2>&1; then
-              if ! cargo install cargo-ndk --version 3.5.4 --locked --quiet >>"$LOG_FILE" 2>&1; then
-                RC=$?
+              RC=0
+              cargo install cargo-ndk --version 3.5.4 --locked --quiet >>"$LOG_FILE" 2>&1 || RC=$?
+              if [ "$RC" -ne 0 ]; then
                 echo "::error::Native build tool setup failed (exit code ${RC})."
                 exit 1
               fi
@@ -357,9 +362,10 @@ jobs:
             export ANDROID_NDK_ROOT="$NDK_DIR"
 
             mkdir -p ../app/src/main/jniLibs
-            if ! RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
-              cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build -p "$CRATE_NAME" --release $LOCK_FLAG --quiet >>"$LOG_FILE" 2>&1; then
-              RC=$?
+            RC=0
+            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+              cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build -p "$CRATE_NAME" --release $LOCK_FLAG --quiet >>"$LOG_FILE" 2>&1 || RC=$?
+            if [ "$RC" -ne 0 ]; then
               echo "::error::Native cross-compile stage failed (exit code ${RC}). Re-run privately or check local build."
               exit 1
             fi
@@ -488,8 +494,9 @@ jobs:
             GRADLE_ARGS+=(-x lintVitalReleaseSideload -x lintVitalAnalyzeReleaseSideload -x lintVitalReportReleaseSideload)
           fi
 
-          if ! ./gradlew "${GRADLE_ARGS[@]}" >"$LOG_FILE" 2>&1; then
-            RC=$?
+          RC=0
+          ./gradlew "${GRADLE_ARGS[@]}" >"$LOG_FILE" 2>&1 || RC=$?
+          if [ "$RC" -ne 0 ]; then
             echo "::error::Release APK assembly stage failed (exit code ${RC}). Re-run privately or check local build."
             exit 1
           fi
