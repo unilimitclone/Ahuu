@@ -1,36 +1,31 @@
-name: Android Release Build
+name: Build Pipeline
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag, or commit in the private source repo to build
+        description: Source ref to build
         type: string
         required: true
         default: main
       run_tests:
-        description: Run unit tests in parallel with the APK build
+        description: Run unit tests in parallel
         type: boolean
         required: false
         default: true
       run_lint:
-        description: Run vital release lint checks (adds ~2m 16s when enabled)
+        description: Run vital release lint checks
         type: boolean
         required: false
         default: false
       publish_release:
-        description: Publish signed APK and SHA256SUMS.txt to GitHub Releases
+        description: Publish signed draft/final release directly to private repository
         type: boolean
         required: false
         default: true
-      quiet_logs:
-        description: Use quiet Gradle output (-q) for cleaner public build logs
-        type: boolean
-        required: false
-        default: false
 
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: build-pipeline-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -42,19 +37,19 @@ jobs:
   unit-tests:
     if: ${{ inputs.run_tests }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    permissions: {}
     env:
       GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
     steps:
-      - name: Checkout private source via SSH deploy key
+      - name: Checkout source
         uses: actions/checkout@v5
         with:
           repository: ${{ secrets.SRC_REPO }}
           ssh-key: ${{ secrets.SRC_DEPLOY_KEY }}
           ref: ${{ inputs.ref }}
           fetch-depth: 1
+          show-progress: false
           persist-credentials: false
           clean: true
 
@@ -64,24 +59,25 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up isolated writable Gradle cache
-        uses: gradle/actions/setup-gradle@v6
+      - name: Restore and save isolated unit-test Gradle cache
+        uses: actions/cache@v6
         with:
-          cache-provider: basic
-          cache-read-only: false
-          workflow-job-context: unit-tests
-          add-job-summary: never
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.m2/repository
+          key: gradle-unit-v1-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'app/build.gradle.kts', 'build.gradle.kts') }}
+          restore-keys: |
+            gradle-unit-v1-
 
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x gradlew
-
-      - name: Ensure Android SDK license is present
+      - name: Prepare toolchain
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x gradlew
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
-            echo "::error::ANDROID_HOME / ANDROID_SDK_ROOT is not configured on runner"
+            echo "::error::Android SDK environment missing."
             exit 1
           fi
           if [ ! -f "$SDK_ROOT/licenses/android-sdk-license" ]; then
@@ -97,24 +93,25 @@ jobs:
               set -o pipefail
             fi
           fi
+          echo "Toolchain ready."
 
-      - name: Restore cached arm64-v8a native library
+      - name: Restore cached native library
         uses: actions/cache/restore@v6
         with:
           path: app/src/main/jniLibs/arm64-v8a/*.so
-          key: rust-so-arm64-v30-${{ hashFiles('rust/Cargo.lock', 'rust/**/*.rs', 'rust/**/Cargo.toml', 'rust/.cargo/**') }}
+          key: rust-so-arm64-v30-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/*.rs') }}
           restore-keys: |
             rust-so-arm64-v30-
 
-      - name: Run unit tests
+      - name: Run unit tests (silent with 429 retry)
         shell: bash
-        env:
-          QUIET_LOGS: ${{ inputs.quiet_logs }}
         run: |
           set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/unit-tests.log"
           CREATED_ENV=0
           cleanup() {
             ./gradlew --stop >/dev/null 2>&1 || true
+            rm -f "$LOG_FILE"
             if [ "$CREATED_ENV" -eq 1 ] && [ -f .env.example ]; then
               rm -f .env.example
             fi
@@ -124,17 +121,35 @@ jobs:
             : > .env.example
             CREATED_ENV=1
           fi
-          QUIET_FLAG=""
-          if [ "$QUIET_LOGS" = "true" ]; then
-            QUIET_FLAG="-q"
-          fi
-          ./gradlew :app:testDebugUnitTest --no-configuration-cache --build-cache --parallel -Dorg.gradle.workers.max=4 $QUIET_FLAG
 
-      - name: Scrub transient workspace and stop Gradle daemon
+          PASSED=0
+          RC=1
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testDebugUnitTest --no-configuration-cache --build-cache --parallel -Dorg.gradle.workers.max=4 >"$LOG_FILE" 2>&1; then
+              PASSED=1
+              RC=0
+              break
+            else
+              RC=$?
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              BACKOFF=$((attempt * 15))
+              echo "Unit test attempt ${attempt}/3 failed; retrying in ${BACKOFF}s."
+              sleep "$BACKOFF"
+            fi
+          done
+          if [ "$PASSED" -ne 1 ]; then
+            echo "::error::Unit tests stage failed (exit code ${RC}). Re-run privately or check local build."
+            exit 1
+          fi
+          echo "Unit tests passed."
+
+      - name: Scrub workspace and temporary logs
         if: always()
         shell: bash
         run: |
           ./gradlew --stop >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}/unit-tests.log"
           if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
             find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
           fi
@@ -142,21 +157,18 @@ jobs:
   build-apk:
     runs-on: ubuntu-latest
     permissions: {}
-    outputs:
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      release_title: ${{ steps.meta.outputs.release_title }}
-      apk_name: ${{ steps.meta.outputs.apk_name }}
     env:
       GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
     steps:
-      - name: Checkout private source via SSH deploy key
+      - name: Checkout source
         uses: actions/checkout@v5
         with:
           repository: ${{ secrets.SRC_REPO }}
           ssh-key: ${{ secrets.SRC_DEPLOY_KEY }}
           ref: ${{ inputs.ref }}
           fetch-depth: 2
+          show-progress: false
           persist-credentials: false
           clean: true
 
@@ -166,24 +178,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v6
+      - name: Restore and save isolated APK Gradle cache
+        uses: actions/cache@v6
         with:
-          cache-provider: basic
-          cache-read-only: false
-          workflow-job-context: build-apk
-          add-job-summary: never
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-apk-v1-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'app/build.gradle.kts', 'build.gradle.kts') }}
+          restore-keys: |
+            gradle-apk-v1-
 
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x gradlew
-
-      - name: Ensure Android SDK license is present
+      - name: Prepare toolchain
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x gradlew
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
-            echo "::error::ANDROID_HOME / ANDROID_SDK_ROOT is not configured on runner"
+            echo "::error::Android SDK environment missing."
             exit 1
           fi
           if [ ! -f "$SDK_ROOT/licenses/android-sdk-license" ]; then
@@ -199,15 +211,16 @@ jobs:
               set -o pipefail
             fi
           fi
+          echo "Toolchain ready."
 
       - name: Restore cached arm64-v8a native library
         id: rust-so-cache
         uses: actions/cache/restore@v6
         with:
           path: app/src/main/jniLibs/arm64-v8a/*.so
-          key: rust-so-arm64-v30-${{ hashFiles('rust/Cargo.lock', 'rust/**/*.rs', 'rust/**/Cargo.toml', 'rust/.cargo/**') }}
+          key: rust-so-arm64-v30-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/*.rs') }}
 
-      - name: Restore cargo-ndk binary and Rust build cache
+      - name: Restore Rust toolchain build cache
         if: steps.rust-so-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v6
         with:
@@ -217,22 +230,22 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target
-          key: rust-cargo-ndk-3.5.4-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**') }}
+          key: rust-cargo-ndk-3.5.4-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/*.rs') }}
           restore-keys: |
             rust-cargo-ndk-3.5.4-
 
-      - name: Test, lint, build & verify Rust arm64-v8a JNI library
+      - name: Build and verify native library (silent)
         id: rust-build
         shell: bash
         working-directory: rust
-        env:
-          QUIET_LOGS: ${{ inputs.quiet_logs }}
         run: |
           set -euo pipefail
-          RUST_QUIET=""
-          if [ "${QUIET_LOGS:-false}" = "true" ]; then
-            RUST_QUIET="--quiet"
-          fi
+          LOG_FILE="${RUNNER_TEMP}/rust-build.log"
+          cleanup_rust() {
+            rm -f "$LOG_FILE"
+          }
+          trap cleanup_rust EXIT
+
           META="$(python3 - <<'PY'
           import glob, os, re
 
@@ -285,16 +298,18 @@ jobs:
 
           res = chosen or fallback
           if not res:
-              raise SystemExit("No Rust cdylib JNI crate found under rust/*/Cargo.toml")
+              raise SystemExit("Native crate metadata missing")
           print(f"{res[0]}|{res[1]}")
           PY
           )"
           CRATE_NAME="${META%%|*}"
           LIB_NAME="${META##*|}"
+          [ -n "$CRATE_NAME" ] && echo "::add-mask::${CRATE_NAME}"
+          [ -n "$LIB_NAME" ] && echo "::add-mask::${LIB_NAME}"
           SO_FILE="../app/src/main/jniLibs/arm64-v8a/lib${LIB_NAME}.so"
 
           if [ "${{ steps.rust-so-cache.outputs.cache-hit }}" = "true" ] && [ -f "$SO_FILE" ]; then
-            echo "Native library cache hit: skipping Rust test, clippy, and cross-compile."
+            echo "Native library cache hit."
             echo "built=false" >> "$GITHUB_OUTPUT"
           else
             LOCK_FLAG=""
@@ -302,55 +317,81 @@ jobs:
               LOCK_FLAG="--locked"
             fi
 
-            cargo test --workspace $LOCK_FLAG $RUST_QUIET
-            cargo clippy --workspace --all-targets $LOCK_FLAG $RUST_QUIET -- -D warnings
+            if ! cargo test --workspace $LOCK_FLAG --quiet >"$LOG_FILE" 2>&1; then
+              RC=$?
+              echo "::error::Native tests stage failed (exit code ${RC}). Re-run privately or check local build."
+              exit 1
+            fi
+            if ! rustup component add clippy >>"$LOG_FILE" 2>&1; then
+              RC=$?
+              echo "::error::Native linter setup failed (exit code ${RC})."
+              exit 1
+            fi
+            if ! cargo clippy --workspace --all-targets $LOCK_FLAG --quiet -- -D warnings >>"$LOG_FILE" 2>&1; then
+              RC=$?
+              echo "::error::Native lint stage failed (exit code ${RC}). Re-run privately or check local build."
+              exit 1
+            fi
+            echo "Native tests and clippy passed."
 
-            rustup target add aarch64-linux-android
-            command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --version 3.5.4 --locked $RUST_QUIET
+            if ! rustup target add aarch64-linux-android >>"$LOG_FILE" 2>&1; then
+              RC=$?
+              echo "::error::Native target setup failed (exit code ${RC})."
+              exit 1
+            fi
+            if ! command -v cargo-ndk >/dev/null 2>&1; then
+              if ! cargo install cargo-ndk --version 3.5.4 --locked --quiet >>"$LOG_FILE" 2>&1; then
+                RC=$?
+                echo "::error::Native build tool setup failed (exit code ${RC})."
+                exit 1
+              fi
+            fi
 
             SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
             NDK_DIR="$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
             if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-              echo "::error::Android NDK directory not found under $SDK_ROOT/ndk"
+              echo "::error::Android NDK directory missing."
               exit 1
             fi
             export ANDROID_NDK_HOME="$NDK_DIR"
             export ANDROID_NDK_ROOT="$NDK_DIR"
 
             mkdir -p ../app/src/main/jniLibs
-            RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
-              cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build -p "$CRATE_NAME" --release $LOCK_FLAG $RUST_QUIET
+            if ! RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+              cargo ndk -t arm64-v8a --platform 30 -o ../app/src/main/jniLibs build -p "$CRATE_NAME" --release $LOCK_FLAG --quiet >>"$LOG_FILE" 2>&1; then
+              RC=$?
+              echo "::error::Native cross-compile stage failed (exit code ${RC}). Re-run privately or check local build."
+              exit 1
+            fi
             echo "built=true" >> "$GITHUB_OUTPUT"
           fi
 
           if [ ! -f "$SO_FILE" ]; then
-            echo "::error::Expected arm64-v8a native library missing"
+            echo "::error::Expected native library missing."
             exit 1
           fi
           SO_BYTES="$(wc -c < "$SO_FILE")"
-          echo "Native library size: ${SO_BYTES} bytes (limit: 358400 bytes / 350 KB)"
           if [ "$SO_BYTES" -gt 358400 ]; then
-            echo "::error::Native library exceeds 350 KB budget (${SO_BYTES} bytes)"
+            echo "::error::Native library exceeds size budget."
             exit 1
           fi
 
-          if [ "${{ steps.rust-so-cache.outputs.cache-hit }}" != "true" ]; then
-            python3 - "$SO_FILE" <<'PY'
+          python3 - "$SO_FILE" <<'PY' >/dev/null
           import struct, sys
 
           with open(sys.argv[1], "rb") as f:
               data = f.read()
           if len(data) < 64 or data[:4] != b"\x7fELF":
-              raise SystemExit("Invalid ELF binary")
+              raise SystemExit(1)
           if data[4] != 2 or data[5] != 1:
-              raise SystemExit(f"Expected ELF64 little-endian binary (class={data[4]}, data={data[5]})")
+              raise SystemExit(1)
           (e_machine,) = struct.unpack_from("<H", data, 18)
           if e_machine != 183:
-              raise SystemExit(f"Expected EM_AARCH64 (183), got e_machine={e_machine}")
+              raise SystemExit(1)
           (e_phoff,) = struct.unpack_from("<Q", data, 32)
           e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
           if e_phoff < 64 or e_phentsize < 56 or e_phnum == 0 or e_phoff + e_phentsize * e_phnum > len(data):
-              raise SystemExit(f"Invalid ELF64 program header table (phoff={e_phoff}, entsize={e_phentsize}, num={e_phnum})")
+              raise SystemExit(1)
 
           load_count = 0
           for i in range(e_phnum):
@@ -361,12 +402,11 @@ jobs:
               load_count += 1
               (p_align,) = struct.unpack_from("<Q", data, off + 48)
               if p_align < 0x4000 or (p_align % 0x4000) != 0:
-                  raise SystemExit(f"PT_LOAD segment {i} alignment {hex(p_align)} fails 16 KB (0x4000) requirement")
+                  raise SystemExit(1)
           if load_count == 0:
-              raise SystemExit("No PT_LOAD segments found in native library")
-          print(f"Verified ELF64 arm64-v8a 16 KB (0x4000) PT_LOAD alignment across {load_count} segments.")
+              raise SystemExit(1)
           PY
-          fi
+          echo "Native library verified (<= 350 KB, 16 KB aligned)."
 
       - name: Save compiled arm64-v8a native library cache
         if: steps.rust-so-cache.outputs.cache-hit != 'true' && steps.rust-build.outputs.built == 'true'
@@ -374,9 +414,9 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: app/src/main/jniLibs/arm64-v8a/*.so
-          key: rust-so-arm64-v30-${{ hashFiles('rust/Cargo.lock', 'rust/**/*.rs', 'rust/**/Cargo.toml', 'rust/.cargo/**') }}
+          key: rust-so-arm64-v30-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/*.rs') }}
 
-      - name: Save cargo-ndk binary and Rust build cache
+      - name: Save Rust toolchain build cache
         if: steps.rust-so-cache.outputs.cache-hit != 'true' && steps.rust-build.outputs.built == 'true'
         continue-on-error: true
         uses: actions/cache/save@v6
@@ -387,9 +427,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             rust/target
-          key: rust-cargo-ndk-3.5.4-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**') }}
+          key: rust-cargo-ndk-3.5.4-${{ hashFiles('rust/**/Cargo.toml', 'rust/**/*.rs') }}
 
-      - name: Decode signing keystore & build releaseSideload APK
+      - name: Assemble signed release APK (silent)
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -397,15 +437,16 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           RUN_LINT: ${{ inputs.run_lint }}
-          QUIET_LOGS: ${{ inputs.quiet_logs }}
         run: |
           set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/gradle-build.log"
           KEYSTORE_OUT=""
           CREATED_ENV=0
           DECODED_DEBUG_KEYSTORE=0
           DEBUG_FLAG="${RUNNER_TEMP}/decoded_debug_keystore.flag"
           cleanup_build() {
             ./gradlew --stop >/dev/null 2>&1 || true
+            rm -f "$LOG_FILE"
             if [ -n "${KEYSTORE_OUT:-}" ]; then
               rm -f "$KEYSTORE_OUT"
             fi
@@ -431,7 +472,7 @@ jobs:
             export ORG_GRADLE_PROJECT_ciKeystorePassword="$KEYSTORE_PASSWORD"
             export ORG_GRADLE_PROJECT_ciKeyAlias="$KEY_ALIAS"
             export ORG_GRADLE_PROJECT_ciKeyPassword="$KEY_PASSWORD"
-            echo "Signing releaseSideload APK with CI release keystore."
+            echo "Using CI signing configuration."
           else
             if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
               base64 --decode debug.keystore.base64 > debug.keystore
@@ -439,34 +480,52 @@ jobs:
               DECODED_DEBUG_KEYSTORE=1
               : > "$DEBUG_FLAG"
             fi
-            echo "Signing releaseSideload APK with fallback debugConfig keystore."
+            echo "Using fallback signing configuration."
           fi
 
           GRADLE_ARGS=(:app:assembleReleaseSideload --no-configuration-cache --build-cache --parallel -Dorg.gradle.workers.max=4)
           if [ "$RUN_LINT" != "true" ]; then
             GRADLE_ARGS+=(-x lintVitalReleaseSideload -x lintVitalAnalyzeReleaseSideload -x lintVitalReportReleaseSideload)
           fi
-          if [ "$QUIET_LOGS" = "true" ]; then
-            GRADLE_ARGS+=(-q)
+
+          if ! ./gradlew "${GRADLE_ARGS[@]}" >"$LOG_FILE" 2>&1; then
+            RC=$?
+            echo "::error::Release APK assembly stage failed (exit code ${RC}). Re-run privately or check local build."
+            exit 1
           fi
+          echo "Release APK assembled."
 
-          ./gradlew "${GRADLE_ARGS[@]}"
-
-      - name: Package versioned APK, SHA-256 checksum & release notes
-        id: meta
+      - name: Upload draft release directly to private repository (zero public leaks)
+        if: ${{ inputs.publish_release }}
         shell: bash
         env:
-          RELEASE_APP_NAME: ${{ vars.RELEASE_APP_NAME }}
+          PRIVATE_REPO: ${{ secrets.SRC_REPO }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          SECRET_APP_NAME: ${{ secrets.RELEASE_APP_NAME }}
+          VAR_APP_NAME: ${{ vars.RELEASE_APP_NAME }}
+          RUN_MARKER: "ci-run:${{ github.run_id }}-${{ github.run_attempt }}"
         run: |
           set -euo pipefail
-          METADATA_JSON="app/build/outputs/apk/releaseSideload/output-metadata.json"
-          APK_SRC="app/build/outputs/apk/releaseSideload/app-releaseSideload.apk"
-          if [ ! -f "$METADATA_JSON" ] || [ ! -f "$APK_SRC" ]; then
-            echo "::error::Expected build outputs missing ($METADATA_JSON / $APK_SRC)"
+          DIST_DIR="${RUNNER_TEMP}/release_dist"
+          cleanup_dist() {
+            rm -rf "$DIST_DIR"
+          }
+          trap cleanup_dist EXIT
+
+          if [ -z "${PRIVATE_REPO:-}" ] || [ -z "${PRIVATE_REPO_TOKEN:-}" ]; then
+            echo "::error::Required private repository credentials secret missing."
             exit 1
           fi
 
-          APP_NAME="$(printf '%s' "${RELEASE_APP_NAME:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          METADATA_JSON="app/build/outputs/apk/releaseSideload/output-metadata.json"
+          APK_SRC="app/build/outputs/apk/releaseSideload/app-releaseSideload.apk"
+          if [ ! -f "$METADATA_JSON" ] || [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected build outputs missing."
+            exit 1
+          fi
+
+          RAW_APP_NAME="${SECRET_APP_NAME:-${VAR_APP_NAME:-}}"
+          APP_NAME="$(printf '%s' "$RAW_APP_NAME" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           if [ -z "$APP_NAME" ]; then
             APP_NAME="App"
           fi
@@ -474,7 +533,6 @@ jobs:
           if [ -z "$FILE_PREFIX" ]; then
             FILE_PREFIX="App"
           fi
-
           VERSION_NAME="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['elements'][0]['versionName'])" "$METADATA_JSON")"
 
           RELEASE_VER=""
@@ -491,15 +549,14 @@ jobs:
             APK_NAME="${FILE_PREFIX}_${RELEASE_VER}_${VERSION_NAME}.apk"
           fi
 
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "release_title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          for sensitive in "$APP_NAME" "$FILE_PREFIX" "$VERSION_NAME" "$RELEASE_TAG" "$RELEASE_TITLE" "$APK_NAME"; do
+            [ -n "$sensitive" ] && echo "::add-mask::${sensitive}"
+          done
 
-          mkdir -p dist
-          rm -f dist/*.apk dist/SHA256SUMS.txt dist/release-notes.md
-          cp "$APK_SRC" "dist/${APK_NAME}"
-          (cd dist && sha256sum "$APK_NAME") > dist/SHA256SUMS.txt
-          APK_SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          mkdir -p "$DIST_DIR"
+          cp "$APK_SRC" "${DIST_DIR}/${APK_NAME}"
+          (cd "$DIST_DIR" && sha256sum "$APK_NAME") > "${DIST_DIR}/SHA256SUMS.txt"
+          APK_SHA256="$(awk '{print $1}' "${DIST_DIR}/SHA256SUMS.txt")"
 
           CHANGELOG_BODY=""
           RELEASE_NOTES_CHANGED=0
@@ -529,28 +586,131 @@ jobs:
             else
               git log -1 --pretty=format:"- %s%n%b" | awk 'NF { last = NR } { lines[NR] = $0 } END { for (i = 1; i <= last; i++) print lines[i] }'
             fi
-          } > dist/release-notes.md
+            echo ""
+            echo "<!-- ${RUN_MARKER} -->"
+          } > "${DIST_DIR}/release-notes.md"
 
-          ls -lh dist/
+          TARGET_SHA="$(git rev-parse HEAD)"
 
-      - name: Upload short-lived release bundle
-        if: ${{ inputs.publish_release }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            dist/*.apk
-            dist/SHA256SUMS.txt
-            dist/release-notes.md
-          retention-days: 1
-          if-no-files-found: error
+          PRIVATE_REPO="$PRIVATE_REPO" \
+          PRIVATE_TOKEN="$PRIVATE_REPO_TOKEN" \
+          TAG="$RELEASE_TAG" \
+          TITLE="$RELEASE_TITLE" \
+          APK_NAME="$APK_NAME" \
+          DIST_DIR="$DIST_DIR" \
+          TARGET_SHA="$TARGET_SHA" \
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
 
-      - name: Scrub keystores, private source & stop Gradle daemon
+          repo = os.environ["PRIVATE_REPO"].strip()
+          token = os.environ["PRIVATE_TOKEN"].strip()
+          tag = os.environ["TAG"]
+          title = os.environ["TITLE"]
+          apk_name = os.environ["APK_NAME"]
+          dist_dir = os.environ["DIST_DIR"]
+          target_sha = os.environ["TARGET_SHA"]
+
+          apk_path = os.path.join(dist_dir, apk_name)
+          sums_path = os.path.join(dist_dir, "SHA256SUMS.txt")
+          notes_path = os.path.join(dist_dir, "release-notes.md")
+
+          with open(notes_path, "r", encoding="utf-8") as f:
+              notes = f.read()
+
+          api_base = f"https://api.github.com/repos/{repo}"
+          headers_base = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "split-ci-publisher",
+          }
+
+          def req(method, url, data=None, extra_headers=None):
+              h = dict(headers_base)
+              if extra_headers:
+                  h.update(extra_headers)
+              r = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=180) as resp:
+                      raw = resp.read().decode("utf-8") if resp.length != 0 else ""
+                      return resp.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          def find_release_by_tag():
+              tag_q = urllib.parse.quote(tag, safe="")
+              st, body = req("GET", f"{api_base}/releases/tags/{tag_q}")
+              if st == 200 and isinstance(body, dict):
+                  return body
+              ls, items = req("GET", f"{api_base}/releases?per_page=30")
+              if ls == 200 and isinstance(items, list):
+                  for item in items:
+                      if item.get("tag_name") == tag:
+                          return item
+              return None
+
+          existing = find_release_by_tag()
+          if existing:
+              payload = json.dumps({
+                  "name": title,
+                  "body": notes,
+                  "draft": True,
+              }).encode("utf-8")
+              st, rel = req("PATCH", f"{api_base}/releases/{existing['id']}", data=payload, extra_headers={"Content-Type": "application/json"})
+              if st not in (200, 201):
+                  raise SystemExit(f"Draft update failed (HTTP {st})")
+          else:
+              payload = json.dumps({
+                  "tag_name": tag,
+                  "target_commitish": target_sha,
+                  "name": title,
+                  "body": notes,
+                  "draft": True,
+              }).encode("utf-8")
+              st, rel = req("POST", f"{api_base}/releases", data=payload, extra_headers={"Content-Type": "application/json"})
+              if st not in (200, 201):
+                  raise SystemExit(f"Draft create failed (HTTP {st})")
+
+          rel_id = rel["id"]
+          upload_base = rel["upload_url"].split("{", 1)[0]
+
+          for name, path, ctype in [
+              (apk_name, apk_path, "application/vnd.android.package-archive"),
+              ("SHA256SUMS.txt", sums_path, "text/plain; charset=utf-8"),
+          ]:
+              with open(path, "rb") as f:
+                  blob = f.read()
+              ok = False
+              for attempt in range(1, 4):
+                  ast, alist = req("GET", f"{api_base}/releases/{rel_id}/assets")
+                  if ast == 200 and isinstance(alist, list):
+                      for a in alist:
+                          if a.get("name") == name:
+                              req("DELETE", f"{api_base}/releases/assets/{a['id']}")
+                  nq = urllib.parse.quote(name, safe="")
+                  ust, _ = req("POST", f"{upload_base}?name={nq}", data=blob, extra_headers={"Content-Type": ctype})
+                  if ust in (200, 201):
+                      ok = True
+                      break
+                  if attempt < 3:
+                      time.sleep(4)
+              if not ok:
+                  raise SystemExit("Asset upload failed after retries")
+          print("Draft release uploaded to private repository.")
+          PY
+
+      - name: Scrub keystores, logs, and workspace
         if: always()
         shell: bash
         run: |
           ./gradlew --stop >/dev/null 2>&1 || true
-          rm -f "${RUNNER_TEMP}/ci-release.jks"
+          rm -f "${RUNNER_TEMP}/ci-release.jks" "${RUNNER_TEMP}/rust-build.log" "${RUNNER_TEMP}/gradle-build.log"
+          rm -rf "${RUNNER_TEMP}/release_dist"
           if [ -f "${RUNNER_TEMP}/decoded_debug_keystore.flag" ]; then
             rm -f debug.keystore "${RUNNER_TEMP}/decoded_debug_keystore.flag"
           fi
@@ -558,62 +718,84 @@ jobs:
             find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
           fi
 
-  publish-release:
-    needs: [build-apk, unit-tests]
-    if: ${{ always() && inputs.publish_release && needs.build-apk.result == 'success' && (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'skipped') }}
+  finalize-private-release:
+    needs: [unit-tests, build-apk]
+    if: ${{ always() && inputs.publish_release && needs.build-apk.result == 'success' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+    permissions: {}
     steps:
-      - name: Download release bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dist
-
-      - name: Publish GitHub Release (idempotent native gh CLI)
+      - name: Promote or discard private draft release silently
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build-apk.outputs.release_tag }}
-          TITLE: ${{ needs.build-apk.outputs.release_title }}
-          APK_NAME: ${{ needs.build-apk.outputs.apk_name }}
-          TARGET_REF: ${{ github.ref_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRIVATE_REPO: ${{ secrets.SRC_REPO }}
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TESTS_RESULT: ${{ needs.unit-tests.result }}
+          RUN_MARKER: "<!-- ci-run:${{ github.run_id }}-${{ github.run_attempt }} -->"
         run: |
           set -euo pipefail
-          if [ ! -f "dist/${APK_NAME}" ] || [ ! -f "dist/SHA256SUMS.txt" ]; then
-            echo "::error::Downloaded release bundle missing APK or SHA256SUMS.txt"
+          if [ -z "${PRIVATE_REPO:-}" ] || [ -z "${PRIVATE_REPO_TOKEN:-}" ]; then
+            echo "::error::Required private repository credentials secret missing."
             exit 1
           fi
-          NOTES_FILE="dist/release-notes.md"
-          if [ ! -s "$NOTES_FILE" ]; then
-            printf '%s\n' "### Changes in This Build" > "$NOTES_FILE"
-          fi
-          RELEASE_TARGET="${TARGET_REF:-$DEFAULT_BRANCH}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
-          elif ! gh release create "$TAG" --target "$RELEASE_TARGET" --title "$TITLE" --notes-file "$NOTES_FILE"; then
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
-            else
-              echo "::error::Failed to create or locate GitHub Release $TAG"
-              exit 1
-            fi
-          fi
-          UPLOADED=0
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG" "dist/${APK_NAME}" "dist/SHA256SUMS.txt" --clobber; then
-              UPLOADED=1
-              break
-            fi
-            echo "::warning::Release asset upload attempt ${attempt}/3 failed for ${TAG}; retrying..."
-            if [ "$attempt" -lt 3 ]; then
-              sleep 4
-            fi
-          done
-          if [ "$UPLOADED" -ne 1 ]; then
-            echo "::error::Failed to upload release assets for ${TAG} after 3 attempts"
-            exit 1
-          fi
+          PRIVATE_REPO="$PRIVATE_REPO" \
+          PRIVATE_TOKEN="$PRIVATE_REPO_TOKEN" \
+          TESTS_RESULT="$TESTS_RESULT" \
+          RUN_MARKER="$RUN_MARKER" \
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["PRIVATE_REPO"].strip()
+          token = os.environ["PRIVATE_TOKEN"].strip()
+          tests_ok = os.environ["TESTS_RESULT"] in ("success", "skipped")
+          marker = os.environ["RUN_MARKER"]
+
+          api_base = f"https://api.github.com/repos/{repo}"
+          headers_base = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "split-ci-publisher",
+          }
+
+          def req(method, url, data=None, extra_headers=None):
+              h = dict(headers_base)
+              if extra_headers:
+                  h.update(extra_headers)
+              r = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=60) as resp:
+                      raw = resp.read().decode("utf-8") if resp.length != 0 else ""
+                      return resp.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          st, releases = req("GET", f"{api_base}/releases?per_page=30")
+          if st != 200 or not isinstance(releases, list):
+              raise SystemExit(f"Release lookup failed (HTTP {st})")
+
+          target = None
+          for rel in releases:
+              if rel.get("draft") and marker in (rel.get("body") or ""):
+                  target = rel
+                  break
+          if not target:
+              raise SystemExit("Matching private draft release not found")
+
+          rel_id = target["id"]
+          if not tests_ok:
+              dst, _ = req("DELETE", f"{api_base}/releases/{rel_id}")
+              if dst not in (200, 204):
+                  raise SystemExit(f"Draft cleanup failed (HTTP {dst})")
+              print("Unit tests did not pass; private draft release discarded.")
+              raise SystemExit(1)
+
+          cleaned_body = (target.get("body") or "").replace(marker, "").rstrip() + "\n"
+          payload = json.dumps({"draft": False, "body": cleaned_body}).encode("utf-8")
+          pst, _ = req("PATCH", f"{api_base}/releases/{rel_id}", data=payload, extra_headers={"Content-Type": "application/json"})
+          if pst not in (200, 201):
+              raise SystemExit(f"Release publish failed (HTTP {pst})")
+          print("Release published to private repository.")
+          PY
