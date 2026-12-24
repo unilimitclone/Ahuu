@@ -1,0 +1,251 @@
+name: Maintenance
+
+on:
+  workflow_run:
+    workflows:
+      - "Build Pipeline"
+    types:
+      - completed
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: maintenance-sweep
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sweep:
+    name: Maintenance sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: write
+    env:
+      TZ: Asia/Kolkata
+    steps:
+      - name: Record outcome and prune workflow history
+        shell: bash
+        env:
+          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          try:
+              from zoneinfo import ZoneInfo
+              IST_TZ = ZoneInfo("Asia/Kolkata")
+          except Exception:
+              IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+          SEVEN_DAYS_SECONDS = 7 * 86400
+          HEADER = "# Run Log\n\n| Triggered (IST) | Status |\n| --- | --- |\n"
+          NEUTRAL_ACTOR = {"name": "CI", "email": "ci@users.noreply.github.com"}
+
+          def parse_iso_utc(raw):
+              if not raw:
+                  return None
+              text = str(raw).strip()
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              dt = datetime.datetime.fromisoformat(text)
+              if dt.tzinfo is None:
+                  dt = dt.replace(tzinfo=datetime.timezone.utc)
+              return dt.astimezone(datetime.timezone.utc)
+
+          def format_ist(dt_utc):
+              return dt_utc.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
+
+          def map_status(conclusion):
+              val = str(conclusion or "").strip().lower()
+              if val == "success":
+                  return "PASSED"
+              if val == "cancelled":
+                  return "CANCELLED"
+              return "FAILED"
+
+          def make_requester(token):
+              base_headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "maintenance-runner",
+              }
+
+              def api(method, url, payload=None):
+                  headers = dict(base_headers)
+                  data = None
+                  if payload is not None:
+                      data = json.dumps(payload).encode("utf-8")
+                      headers["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          raw = resp.read().decode("utf-8") if resp.length != 0 else ""
+                          return resp.status, (json.loads(raw) if raw else None)
+                  except urllib.error.HTTPError as exc:
+                      try:
+                          exc.read()
+                      except Exception:
+                          pass
+                      return exc.code, None
+
+              return api
+
+          def append_run_log(api, api_base, ts_utc, status_label):
+              url = f"{api_base}/contents/RUN_LOG.md"
+              entry = f"| {format_ist(ts_utc)} | {status_label} |\n"
+              for attempt in range(3):
+                  st, body = api("GET", url)
+                  sha = None
+                  if st == 200 and isinstance(body, dict):
+                      sha = body.get("sha")
+                      encoded = (body.get("content") or "").replace("\n", "")
+                      current = base64.b64decode(encoded).decode("utf-8") if encoded else ""
+                      if not current.strip():
+                          updated = HEADER + entry
+                      else:
+                          if not current.endswith("\n"):
+                              current += "\n"
+                          updated = current + entry
+                  elif st == 404:
+                      updated = HEADER + entry
+                  else:
+                      return False
+
+                  put_payload = {
+                      "message": "Update run log",
+                      "content": base64.b64encode(updated.encode("utf-8")).decode("ascii"),
+                      "author": NEUTRAL_ACTOR,
+                      "committer": NEUTRAL_ACTOR,
+                  }
+                  if sha:
+                      put_payload["sha"] = sha
+                  pst, _ = api("PUT", url, payload=put_payload)
+                  if pst in (200, 201):
+                      return True
+                  if pst == 409 and attempt < 2:
+                      time.sleep(1 + attempt)
+                      continue
+                  return False
+              return False
+
+          def delete_run_with_logs(api, api_base, run_id):
+              api("DELETE", f"{api_base}/actions/runs/{run_id}/logs")
+              dst, _ = api("DELETE", f"{api_base}/actions/runs/{run_id}")
+              return dst in (200, 202, 204, 404)
+
+          def main():
+              token = os.environ.get("GH_API_TOKEN", "").strip()
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+              event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+              current_wf_name = os.environ.get("GITHUB_WORKFLOW", "").strip()
+              raw_run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+              if not token or not repo:
+                  return 1
+
+              current_run_id = int(raw_run_id) if raw_run_id.isdigit() else None
+              api_base = f"https://api.github.com/repos/{repo}"
+              api = make_requester(token)
+              now_utc = datetime.datetime.now(datetime.timezone.utc)
+              ok = True
+
+              trigger_run_id = None
+              trigger_conclusion = None
+              if event_name == "workflow_run" and event_path and os.path.isfile(event_path):
+                  with open(event_path, "r", encoding="utf-8") as f:
+                      event_data = json.load(f)
+                  wf_run = event_data.get("workflow_run") or {}
+                  if isinstance(wf_run.get("id"), int):
+                      trigger_run_id = wf_run["id"]
+                  trigger_conclusion = str(wf_run.get("conclusion") or "").strip().lower()
+                  ts_utc = (
+                      parse_iso_utc(wf_run.get("created_at"))
+                      or parse_iso_utc(wf_run.get("run_started_at"))
+                      or now_utc
+                  )
+                  status_label = map_status(trigger_conclusion)
+                  if not append_run_log(api, api_base, ts_utc, status_label):
+                      ok = False
+
+              deleted_ids = set()
+              for page in range(1, 11):
+                  st, body = api("GET", f"{api_base}/actions/runs?per_page=100&page={page}")
+                  if st != 200 or not isinstance(body, dict):
+                      ok = False
+                      break
+                  runs = body.get("workflow_runs") or []
+                  if not runs:
+                      break
+                  for run in runs:
+                      run_id = run.get("id")
+                      if not isinstance(run_id, int) or run_id == current_run_id:
+                          continue
+                      if run.get("status") != "completed":
+                          continue
+                      conclusion = str(run.get("conclusion") or "").strip().lower()
+                      run_name = str(run.get("name") or "").strip()
+                      should_delete = False
+                      if trigger_run_id is not None and run_id == trigger_run_id and trigger_conclusion == "success":
+                          should_delete = True
+                      elif current_wf_name and run_name == current_wf_name:
+                          should_delete = True
+                      elif conclusion == "success":
+                          should_delete = True
+                      else:
+                          ref_ts = parse_iso_utc(run.get("updated_at")) or parse_iso_utc(run.get("created_at"))
+                          if ref_ts is not None and (now_utc - ref_ts).total_seconds() >= SEVEN_DAYS_SECONDS:
+                              should_delete = True
+                      if should_delete:
+                          delete_run_with_logs(api, api_base, run_id)
+                          deleted_ids.add(run_id)
+                  if len(runs) < 100:
+                      break
+
+              if (
+                  trigger_run_id is not None
+                  and trigger_conclusion == "success"
+                  and trigger_run_id != current_run_id
+                  and trigger_run_id not in deleted_ids
+              ):
+                  delete_run_with_logs(api, api_base, trigger_run_id)
+
+              for page in range(1, 11):
+                  ast, abody = api("GET", f"{api_base}/actions/artifacts?per_page=100&page={page}")
+                  if ast != 200 or not isinstance(abody, dict):
+                      break
+                  artifacts = abody.get("artifacts") or []
+                  if not artifacts:
+                      break
+                  for art in artifacts:
+                      art_id = art.get("id")
+                      if isinstance(art_id, int):
+                          api("DELETE", f"{api_base}/actions/artifacts/{art_id}")
+                  if len(artifacts) < 100:
+                      break
+
+              return 0 if ok else 1
+
+          try:
+              rc = main()
+          except Exception:
+              rc = 1
+
+          if rc == 0:
+              print("Maintenance complete.")
+          else:
+              print("Maintenance incomplete.", file=sys.stderr)
+          sys.exit(rc)
+          PY
